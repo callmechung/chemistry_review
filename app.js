@@ -42,11 +42,8 @@
       .normalize('NFC')
       .replace(/[\u200B-\u200D\uFEFF\u00AD]/g, '')
       .replace(/\[cite[^\]]*\]/gi, '')
-      // Khôi phục link tự sinh lỗi của Gemini dạng [Ni(CN)₄](https://www.google.com/search?q=aq) -> [Ni(CN)₄](aq)
-      .replace(/\[([^\]]+)\]\(https?:\/\/(?:www\.)?google\.com\/search\?q=([^)&]+)(?:&[^)]*)?\)/gi, (_, inner, q) => {
-        try { return `[${inner}](${decodeURIComponent(q.replace(/\+/g, ' '))})`; }
-        catch { return `[${inner}](${q})`; }
-      })
+      // Xoá hẳn các link trong ngoặc do Gemini tự sinh như (https://www.google.com/search?q=aq)
+      .replace(/\(\s*https?:\/\/[^)\s]+\s*\)/gi, '')
       .replace(/\*\*|__|~~|`/g, '')
       .replace(/\*([^*\n]+)\*/g, '$1')
       .replace(/\s+/g, ' ')
@@ -2603,23 +2600,44 @@ Lưu ý bắt buộc:
     } else if (id === 'stags') {
       draftImport.tags = t.value;
     } else if (id === 'raw') {
-      draftImport.raw = t.value;
-      const prev = $('#parse-preview');
-      if (prev) prev.innerHTML = renderParsePreview(t.value);
-      // Tự điền Môn & Tên đề nếu Gemini trả về header Môn:/Đề: và ô đang trống
-      if (importMode === 'new') {
-        const parsed = parseImport(t.value);
-        if (parsed.meta.subject && !draftImport.subject) {
-          draftImport.subject = parsed.meta.subject;
-          const el = $('#sub-input');
-          if (el) el.value = draftImport.subject;
-        }
-        if (parsed.meta.name && !draftImport.name) {
-          draftImport.name = parsed.meta.name;
-          const el = $('#sname');
-          if (el) el.value = draftImport.name;
-        }
+      syncRawInput(t, false);
+    }
+  });
+
+  function syncRawInput(el, autoClean) {
+    let val = el.value;
+    if (autoClean && val.trim()) {
+      const prep = stripGeminiCodeBlocks(val);
+      const cleaned = prep.text.replace(/\(\s*https?:\/\/[^)\s]+\s*\)/gi, '');
+      if (cleaned !== val) {
+        val = cleaned;
+        el.value = val;
+        showToast('Đã tự dọn mã Python & link thừa trong ngoặc ()');
       }
+    }
+    draftImport.raw = val;
+    const prev = $('#parse-preview');
+    if (prev) prev.innerHTML = renderParsePreview(val);
+    // Tự điền Môn & Tên đề nếu Gemini trả về header Môn:/Đề: và ô đang trống
+    if (importMode === 'new') {
+      const parsed = parseImport(val);
+      if (parsed.meta.subject && !draftImport.subject) {
+        draftImport.subject = parsed.meta.subject;
+        const subEl = $('#sub-input');
+        if (subEl) subEl.value = draftImport.subject;
+      }
+      if (parsed.meta.name && !draftImport.name) {
+        draftImport.name = parsed.meta.name;
+        const nameEl = $('#sname');
+        if (nameEl) nameEl.value = draftImport.name;
+      }
+    }
+  }
+
+  document.addEventListener('paste', e => {
+    const t = e.target;
+    if (t && t.id === 'raw') {
+      setTimeout(() => syncRawInput(t, true), 0);
     }
   });
 
