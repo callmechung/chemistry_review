@@ -42,6 +42,11 @@
       .normalize('NFC')
       .replace(/[\u200B-\u200D\uFEFF\u00AD]/g, '')
       .replace(/\[cite[^\]]*\]/gi, '')
+      // Khôi phục link tự sinh lỗi của Gemini dạng [Ni(CN)₄](https://www.google.com/search?q=aq) -> [Ni(CN)₄](aq)
+      .replace(/\[([^\]]+)\]\(https?:\/\/(?:www\.)?google\.com\/search\?q=([^)&]+)(?:&[^)]*)?\)/gi, (_, inner, q) => {
+        try { return `[${inner}](${decodeURIComponent(q.replace(/\+/g, ' '))})`; }
+        catch { return `[${inner}](${q})`; }
+      })
       .replace(/\*\*|__|~~|`/g, '')
       .replace(/\*([^*\n]+)\*/g, '$1')
       .replace(/\s+/g, ' ')
@@ -791,10 +796,89 @@ Lưu ý bắt buộc:
     return `${header}\n\n${body}`;
   }
 
-  /* ---------- Parser linh hoạt (Việt / Anh / JSON) ---------- */
+  /* ---------- Lọc bỏ phần mã Python / Code output khi copy nguyên phản hồi Gemini ---------- */
+  function stripGeminiCodeBlocks(text) {
+    let cleaned = String(text || '').normalize('NFC');
+    let stripped = false;
+
+    // 1. Gỡ bỏ các block code Markdown dạng ```python ... ``` (không đụng JSON toàn bộ)
+    const withoutFencedCode = cleaned.replace(/```(?:python|py|bash|sh|javascript|js)\b[\s\S]*?```/gi, '');
+    if (withoutFencedCode !== cleaned && withoutFencedCode.trim()) {
+      cleaned = withoutFencedCode;
+      stripped = true;
+    }
+
+    // 2. Xử lý khi copy từ giao diện Gemini có Code Execution (dòng "Python" ... "Code output" ...)
+    const lines = cleaned.split(/\r?\n/);
+    const isCodeHeader = l => /^(?:Python|Code|Mã Python)\s*$/i.test(l.trim());
+    const isOutHeader = l => /^(?:Code\s*output|Output|Kết quả mã)\s*$/i.test(l.trim());
+    const isQuizAnchor = l => {
+      const s = cleanText(l).replace(/^(?:[*•▪◦\-–—>]+|#{1,6})\s*/, '').trim();
+      return /^(?:Môn(?:\s+học)?|Subject|Tag|Đề|Bộ đề|Chủ đề|Chương|Topic|Title)\s*[:\-–]/i.test(s)
+        || /^(?:Phần|Mục|Section|Part)\s+\d+(?:\.\d+)?\s*[:.\-–]/i.test(s)
+        || /^(?:Câu(?:\s+hỏi)?|Question)\s*1\s*(?:\[[^\]]*\])?\s*(?::|\.(?!\d)|\)|[-–])/i.test(s);
+    };
+
+    let lastOutIdx = -1;
+    let hasCodeBlock = false;
+    for (let i = 0; i < lines.length; i++) {
+      if (isCodeHeader(lines[i])) hasCodeBlock = true;
+      if (isOutHeader(lines[i])) lastOutIdx = i;
+    }
+
+    if (hasCodeBlock || lastOutIdx >= 0) {
+      // Ưu tiên lấy phần nội dung chính thức sau "Code output" cuối cùng (bỏ qua dòng log như VALIDATION PASSED!)
+      if (lastOutIdx >= 0) {
+        const afterOut = lines.slice(lastOutIdx + 1);
+        const anchorIdx = afterOut.findIndex(isQuizAnchor);
+        if (anchorIdx >= 0) {
+          const candidate = afterOut.slice(anchorIdx).join('\n').trim();
+          if (/(?:Câu(?:\s+hỏi)?|Question)\s*\d+\s*(?::|\.(?!\d)|\)|[-–])/i.test(candidate)) {
+            return { text: candidate, stripped: true };
+          }
+        }
+      }
+
+      // Fallback: loại bỏ từng đoạn code nằm sau dòng "Python" cho đến "Code output" hoặc điểm bắt đầu đề
+      const kept = [];
+      let skippingCode = false;
+      for (let i = 0; i < lines.length; i++) {
+        const cur = lines[i];
+        if (isCodeHeader(cur)) {
+          skippingCode = true;
+          stripped = true;
+          continue;
+        }
+        if (isOutHeader(cur)) {
+          skippingCode = false;
+          stripped = true;
+          continue;
+        }
+        if (skippingCode) {
+          if (isQuizAnchor(cur) && !/"""|'''|print\(|import\s+|def\s+/.test(cur)) {
+            skippingCode = false;
+            kept.push(cur);
+          }
+          continue;
+        }
+        kept.push(cur);
+      }
+      const joined = kept.join('\n').trim();
+      if (joined) return { text: joined, stripped: true };
+    }
+
+    return { text: cleaned.trim(), stripped };
+  }
+
+  /* ---------- Parser linh hoạt (Việt / Anh / JSON / Gemini Code Execution) ---------- */
   function parseImport(text) {
-    const trimmed = String(text || '').trim();
-    if (!trimmed) return { meta: {}, parts: [], qs: [], bad: [] };
+    const rawTrimmed = String(text || '').trim();
+    if (!rawTrimmed) return { meta: {}, parts: [], qs: [], bad: [], strippedCode: false };
+
+    const prep = stripGeminiCodeBlocks(rawTrimmed);
+    const trimmed = prep.text;
+    const strippedCode = prep.stripped;
+    if (!trimmed) return { meta: {}, parts: [], qs: [], bad: [], strippedCode };
 
     // Hỗ trợ dán JSON trực tiếp nếu người dùng muốn
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
@@ -823,7 +907,7 @@ Lưu ý bắt buộc:
             else if (ans == null || ans < 0 || ans > 3) bad.push(`Câu ${id}: đáp án không hợp lệ`);
             else qs.push({ id, part: Number.isInteger(item.part) && item.part < parts.length ? item.part : 0, q: qText, o: opts.map(cleanText), a: ans, e: expl });
           });
-          return { meta, parts, qs, bad };
+          return { meta, parts, qs, bad, strippedCode };
         }
       } catch {
         // Fallback to text parser
@@ -898,8 +982,8 @@ Lưu ý bắt buộc:
         continue;
       }
 
-      // Question start: Câu 1: ... | Question 1: ... | Q1: ... | 1. ... (only if not option)
-      if ((m = s.match(/^(?:Câu(?:\s+hỏi)?|Question|Q)\s*(\d+)\s*(?:\[[^\]]*\])?\s*[:.)\-–]\s*(.*)$/i))) {
+      // Question start: Câu 1: ... | Question 1: ... | Q1: ... (tránh nhầm mã kiểu Q2.15:)
+      if ((m = s.match(/^(?:Câu(?:\s+hỏi)?|Question|Q)\s*(\d+)\s*(?:\[[^\]]*\])?\s*(?::|\.(?!\d)|\)|[-–])\s*(.*)$/i))) {
         if (!parts.length) parts.push({ code: 'Phần 1', name: 'Nội dung chung' });
         q = { id: +m[1], part: parts.length - 1, q: cleanText(m[2]), o: [], e: '' };
         qs.push(q);
@@ -956,7 +1040,8 @@ Lưu ý bắt buộc:
         name: parts[k].name
       })),
       qs,
-      bad
+      bad,
+      strippedCode
     };
   }
 
@@ -1957,6 +2042,7 @@ Lưu ý bắt buộc:
       return `<div class="parse-preview"><span class="tag bad">Chưa nhận diện được câu hỏi nào</span></div>`;
     }
     const metaBadges = [
+      r.strippedCode ? `<span class="tag acc">✨ Đã tự lọc phần mã Python / Code output</span>` : '',
       r.meta.subject ? `<span class="tag acc">Tự nhận môn: ${esc(r.meta.subject)}</span>` : '',
       r.meta.name ? `<span class="tag">Tự nhận đề: ${esc(r.meta.name)}</span>` : ''
     ].join('');
